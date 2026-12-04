@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FastAPI Streaming API Demo</title>
+  <style>
+    :root {
+      --bg: #f6f8fb;
+      --card: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --primary: #2563eb;
+      --primary-hover: #1d4ed8;
+      --danger: #dc2626;
+      --code-bg: #0f172a;
+      --code-text: #e2e8f0;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 32px 16px;
+    }
+    .container {
+      max-width: 860px;
+      margin: 0 auto;
+      display: grid;
+      gap: 20px;
+    }
+    header h1 { margin: 0 0 6px; font-size: 24px; }
+    header p { margin: 0; color: var(--muted); font-size: 14px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 20px;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+    }
+    .row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    input[type="text"], input[type="number"], select {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 12px;
+      font-size: 14px;
+      color: var(--text);
+      background: #fff;
+    }
+    input[type="text"] { flex: 1; min-width: 240px; }
+    input[type="number"] { width: 96px; }
+    button {
+      border: none;
+      border-radius: 8px;
+      padding: 9px 16px;
+      font-size: 14px;
+      font-weight: 500;
+      cursor: pointer;
+      color: #fff;
+      background: var(--primary);
+    }
+    button:hover:not(:disabled) { background: var(--primary-hover); }
+    button.stop { background: var(--danger); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .meta {
+      display: flex;
+      gap: 16px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 10px;
+    }
+    .badge {
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #eff6ff;
+      color: var(--primary);
+      font-weight: 600;
+    }
+    pre {
+      margin: 0;
+      background: var(--code-bg);
+      color: var(--code-text);
+      border-radius: 10px;
+      padding: 16px;
+      min-height: 180px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 13px;
+      line-height: 1.6;
+    }
+    a { color: var(--primary); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>FastAPI Streaming API Demo</h1>
+      <p>
+        Interactive client for <code>POST /api/stream/chat</code> (SSE),
+        <code>GET /api/stream/ndjson</code> (NDJSON), and <code>GET /api/stream/text</code> (Plain Text).
+        See <a href="/docs" target="_blank">Swagger /docs</a>.
+      </p>
+    </header>
+
+    <section class="card">
+      <div class="row">
+        <select id="mode" aria-label="Streaming protocol">
+          <option value="sse">SSE Chat (POST /api/stream/chat)</option>
+          <option value="ndjson">Agent Steps (GET /api/stream/ndjson)</option>
+          <option value="text">Plain Text (GET /api/stream/text)</option>
+        </select>
+        <input id="prompt" type="text" value="Explain how FastAPI StreamingResponse works in AI agents." placeholder="Enter prompt or task..." />
+        <label style="font-size:13px;color:var(--muted);">
+          Delay (ms):
+          <input id="delay" type="number" min="0" max="1000" value="40" />
+        </label>
+        <button id="startBtn">Start Stream</button>
+        <button id="stopBtn" class="stop" disabled>Stop</button>
+      </div>
+
+      <div class="meta">
+        <span>Status: <span id="status" class="badge">idle</span></span>
+        <span>Chunks: <strong id="chunks">0</strong></span>
+        <span>Elapsed: <strong id="elapsed">0 ms</strong></span>
+      </div>
+
+      <pre id="output">Click "Start Stream" to watch incremental chunks arrive in real time...</pre>
+    </section>
+  </div>
+
+  <script>
+    const modeEl = document.getElementById("mode");
+    const promptEl = document.getElementById("prompt");
+    const delayEl = document.getElementById("delay");
+    const startBtn = document.getElementById("startBtn");
+    const stopBtn = document.getElementById("stopBtn");
+    const statusEl = document.getElementById("status");
+    const chunksEl = document.getElementById("chunks");
+    const elapsedEl = document.getElementById("elapsed");
+    const outputEl = document.getElementById("output");
+
+    let controller = null;
+
+    function setRunning(running, label) {
+      startBtn.disabled = running;
+      stopBtn.disabled = !running;
+      statusEl.textContent = label;
+    }
+
+    async function runStream() {
+      controller = new AbortController();
+      outputEl.textContent = "";
+      chunksEl.textContent = "0";
+      elapsedEl.textContent = "0 ms";
+      setRunning(true, "streaming...");
+
+      const started = performance.now();
+      const mode = modeEl.value;
+      const prompt = promptEl.value.trim() || "Hello streaming!";
+      const delay = Math.max(0, Math.min(1000, Number(delayEl.value) || 0));
+      let chunkCount = 0;
+
+      try {
+        let resp;
+        if (mode === "sse") {
+          resp = await fetch("/api/stream/chat", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ prompt, delay_ms: delay }),
+            signal: controller.signal,
+          });
+        } else if (mode === "ndjson") {
+          const qs = new URLSearchParams({ task: prompt, steps: "5", delay_ms: String(delay) });
+          resp = await fetch(`/api/stream/ndjson?${qs}`, { signal: controller.signal });
+        } else {
+          const qs = new URLSearchParams({ count: "6", delay_ms: String(delay) });
+          resp = await fetch(`/api/stream/text?${qs}`, { signal: controller.signal });
+        }
+
+        if (!resp.ok || !resp.body) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        let buffer = "";
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          const text = decoder.decode(value, { stream: true });
+
+          if (mode === "sse") {
+            buffer += text;
+            const frames = buffer.split("\n\n");
+            buffer = frames.pop() || "";
+            for (const frame of frames) {
+              const lines = frame.split("\n");
+              let eventName = "message";
+              let dataStr = "";
+              for (const line of lines) {
+                if (line.startsWith("event:")) eventName = line.slice(6).trim();
+                if (line.startsWith("data:")) dataStr += line.slice(5).trim();
+              }
+              if (!dataStr || dataStr === "[DONE]") continue;
+              if (eventName === "token") {
+                const obj = JSON.parse(dataStr);
+                outputEl.textContent += obj.delta;
+                chunkCount += 1;
+              } else if (eventName === "error") {
+                outputEl.textContent += `\n[ERROR] ${dataStr}\n`;
+              }
+            }
+          } else {
+            outputEl.textContent += text;
+            chunkCount += 1;
+          }
+
+          chunksEl.textContent = String(chunkCount);
+          elapsedEl.textContent = `${Math.round(performance.now() - started)} ms`;
+        }
+
+        setRunning(false, "completed");
+      } catch (err) {
+        if (err.name === "AbortError") {
+          outputEl.textContent += "\n\n[Stream cancelled by client]";
+          setRunning(false, "cancelled");
+        } else {
+          outputEl.textContent += `\n\n[Error: ${err.message}]`;
+          setRunning(false, "error");
+        }
+      } finally {
+        elapsedEl.textContent = `${Math.round(performance.now() - started)} ms`;
+      }
+    }
+
+    startBtn.addEventListener("click", runStream);
+    stopBtn.addEventListener("click", () => {
+      if (controller) controller.abort();
+    });
+  </script>
+</body>
+</html>
